@@ -1,0 +1,14 @@
+services:
+  reminder-api:
+    build: .
+    container_name: reminder-api
+    ports:
+      - "8000:8000"
+    environment:
+      REMINDER_DB_PATH: /data/reminders.db
+    volumes:
+      - reminder-data:/data
+    restart: unless-stopped
+
+volumes:
+  reminder-data:
