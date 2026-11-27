@@ -1,7 +1,7 @@
-# 实训提醒效果月报供数接口
+# 实训提醒效果月报与短信频控核查接口
 
-职校教务核对**短信（sms）**与**站内信（in_app）**实训提醒效果的供数服务。
-FastAPI + SQLite，单容器 Docker Compose 启动；写入时增量维护配对与月报，
+职校教务核对**短信（sms）**与**站内信（in_app）**实训提醒效果，并核查短信是否会被频控网关拦下的供数服务。
+FastAPI + SQLite，单容器 Docker Compose 启动；写入时增量维护配对、月报与短信核查结果，
 查询只读预计算表，不重扫原始日志。
 
 ## 1. 业务规则
@@ -15,8 +15,12 @@ FastAPI + SQLite，单容器 Docker Compose 启动；写入时增量维护配对
 | 按提醒的 **UTC 发送月**（`YYYY-MM`）+ 渠道汇总 | 月界用 `calendar.timegm` 按 UTC 计算 |
 | 批量补报/更正/撤销，批内重号整批拒收 | `POST /v1/records/batch`，409 拒收 |
 | 只重算受影响学员课次；跨月/跨渠道移动扣回旧数 | 受影响 (学员,课次) 配对重建 + 受影响 (月,渠道) 整格重建 |
-| 来源记录、配对、月报一起生效，失败保留原状 | 单事务 `BEGIN IMMEDIATE`，异常回滚 |
-| 查询不重扫原始日志 | 月报读 `monthly_report`，配对读 `pairings` |
+| 短信频控：同一学员**跨课次**，24 小时内已有 2 条占额短信时本条超限 | `GET /v1/sms-audits?month=YYYY-MM` |
+| 按 `(UTC 秒, 记录号升序)` 判定；同秒小号先算，恰好早 24h 出窗，超限短信不占名额 | `sms_audit_decisions` 保存判定与窗内占额键 |
+| 改报后只重核所涉学员，最早变动前不重判；状态收敛后复用尾部旧判定 | 同事务增量 reconcile，失败整体回滚 |
+| 旧库启动即可核查；核查查询只读预计算表 | `init_db()` 幂等建表并回填一次 |
+| 来源记录、配对、月报、核查结果一起生效，失败保留原状 | 单事务 `BEGIN IMMEDIATE`，异常回滚 |
+| 查询不重扫原始日志 | 月报读 `monthly_report`，配对读 `pairings`，核查读 `sms_audit_decisions` |
 
 月报指标（每个 `月 + 渠道` 一格）：
 
@@ -67,7 +71,34 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 - `month` 必填，格式 `YYYY-MM`（UTC 月）；`channel` 可选，不传返回该月全部渠道
 - 无数据的格返回零值（`reminders_sent=0, attributed_count=0, pairing_ids=[]`）
 
-### 3.3 配对明细（核对用）
+### 3.3 短信超频核查
+
+`GET /v1/sms-audits?month=2024-10[&student_id=stu1001]`
+
+返回按 UTC 发送月过滤的超限短信列表，顺序为 `ts ASC, record_id ASC`。每条包含：
+
+| 字段 | 说明 |
+| --- | --- |
+| `record_id` / `student_id` / `session_id` / `ts` | 超限短信的记录号、学员、课次、UTC 发送秒 |
+| `report_month` | UTC 发送月 `YYYY-MM` |
+| `occupant_record_ids` | 本条判定时窗内占用两个名额的短信记录号，按 `(ts, record_id)` 排序 |
+| `occupant_records` | 两个占额记录的 `{record_id, ts}`，便于直接核对 24 小时边界 |
+
+判定口径：
+
+1. 只看 `channel=sms` 的提醒；同一学员的不同课次合并核查，学员之间独立。
+2. 全量顺序为 `(ts ASC, record_id ASC)`，记录号按文本字典序。
+3. 当前短信之前严格满足 `prior.ts > current.ts - 86400` 的占额短信在窗内；
+   与当前短信同秒但记录号更小的记录算，恰好早 24 小时（`prior.ts = current.ts - 86400`）不算。
+4. 窗内已有两条未超限且占名额的短信时，当前短信超限；超限短信不进入占额队列。
+
+需要信封格式时可用 `GET /v1/audits/sms-frequency?month=2024-10`，返回
+`{month, count, items, ...}`；`occupying_record_ids`、`quota_record_ids`、
+`blocked_by` 等为兼容别名字段。另提供常见路径别名（如
+`/v1/audits/sms-over-limit`、`/v1/sms/overlimit`）和
+`POST /v1/audits/sms/rebuild` 手动回填入口。
+
+### 3.4 配对明细（核对用）
 
 `GET /v1/pairings[?month=2024-10][&channel=sms][&student_id=stu1001]`
 
@@ -117,6 +148,30 @@ curl -s -X POST http://localhost:8000/v1/records/batch \
 ]'
 curl -s "http://localhost:8000/v1/reports/monthly?month=2024-09&channel=sms"
 curl -s "http://localhost:8000/v1/reports/monthly?month=2024-10&channel=sms"
+
+# 7) 短信频控核查：同一学员跨课次，第三条在 24h 窗内 -> 超限
+curl -s -X POST http://localhost:8000/v1/records/batch \
+  -H 'Content-Type: application/json' -d '[
+  {"op":"insert","record_type":"reminder","record_id":"limit-a",
+   "student_id":"stu2002","session_id":"ses-a","ts":1730419180,"channel":"sms"},
+  {"op":"insert","record_type":"reminder","record_id":"limit-b",
+   "student_id":"stu2002","session_id":"ses-b","ts":1730419190,"channel":"sms"},
+  {"op":"insert","record_type":"reminder","record_id":"limit-blocked",
+   "student_id":"stu2002","session_id":"ses-c","ts":1730419200,"channel":"sms"}
+]'
+curl -s "http://localhost:8000/v1/sms-audits?month=2024-11"
+# => limit-blocked，occupant_record_ids=["limit-a","limit-b"]
+
+# 8) 跨月改报：把被拦短信从 2024-11-01T00:00:00Z 更正到
+#    2024-10-31T23:59:59Z。它仍排在两个占额记录之后，因此仍超限，
+#    但核查结果从 11 月移动到 10 月。
+curl -s -X POST http://localhost:8000/v1/records/batch \
+  -H 'Content-Type: application/json' -d '[
+  {"op":"update","record_type":"reminder","record_id":"limit-blocked",
+   "student_id":"stu2002","session_id":"ses-c","ts":1730419199,"channel":"sms"}
+]'
+curl -s "http://localhost:8000/v1/sms-audits?month=2024-11"   # => []
+curl -s "http://localhost:8000/v1/sms-audits?month=2024-10"
 ```
 
 ## 5. 自测
@@ -126,15 +181,20 @@ pip install httpx pytest
 pytest tests/ -v
 ```
 
-15 个用例覆盖：基础归因、最后提醒胜出、7 天边界（含恰好 7 天）、首次签到与同秒排序、
-无提醒不配对、批内重号/撞号/缺号/类型不符整批拒收、空批次、跨月跨渠道扣回、
-级联撤销、纯提醒撤销的发送数扣回、字段校验、全渠道查询、多学员课次独立计数。
+当前共 28 个用例：原有 15 个覆盖基础归因、最后提醒胜出、7 天边界（含恰好 7 天）、
+首次签到与同秒排序、无提醒不配对、批内重号/撞号/缺号/类型不符整批拒收、空批次、
+跨月跨渠道扣回、级联撤销、纯提醒撤销的发送数扣回、字段校验、全渠道查询、
+多学员课次独立计数；新增 13 个短信核查用例覆盖两条名额阈值、超限不占名额、
+恰好 24 小时边界、同秒记录号排序、跨课次/学员隔离、站内信忽略、UTC 月过滤、
+跨月更正、撤销重核、失败保留原状、旧库回填、增量尾部复用，以及随机改报后
+增量结果与全量判定逐项一致。
 
 ## 6. 存储与增量重算设计
 
 - `source_records`：来源记录（提醒/签到），只在写入路径与受影响课次重算时按索引访问
 - `pairings`：预计算配对，`checkin_record` 唯一约束保证一个学员课次至多一条配对
 - `monthly_report`：预计算月报，主键 `(report_month, channel)`，`pairing_ids` 存逗号分隔编号
+- `sms_audit_decisions`：每条短信一行的频控判定，保存是否超限、超限原因中的两个占额编号，以及判定前后的窗内占额 `(编号,秒)`；核查 API 按 `(report_month, is_overlimit, ts, record_id)` 索引读取
 
 写入一批时：
 
@@ -145,7 +205,10 @@ pytest tests/ -v
 4. 仅对受影响课次删除旧配对并按规则重新归因
 5. 汇总写入后实际涉及的提醒格、新配对格与第 2 步记下的旧格，逐格整表重建月报
    —— 旧格重建即把移走的发送数/归因数/配对编号自然扣回
-6. 全部成功才 commit；任一异常 rollback，库保留原状
+6. 对所涉学员增量重核短信：以旧/新 SMS 序列中最早变动键为起点，更早的判定行保留；
+   越过最后变动键后，若当前窗内占额 `(record_id, ts)` 与旧判定前状态一致，
+   剩余尾部直接复制旧判定和占额依据
+7. 全部成功才 commit；任一异常 rollback，来源、配对、月报、核查结果均保留原状
 
 并发：进程内写锁串行化所有写事务，SQLite 开 WAL + busy_timeout，读写互不阻塞。
 
@@ -156,6 +219,12 @@ pytest tests/ -v
 - 提醒/签到接收，记录号、匿名学员号、课次、UTC 秒、提醒渠道完整落库
 - 首次签到、签到前 7 天内最后提醒归因、同秒按记录号排序（文本字典序）
 - 按提醒 UTC 发送月 + 渠道的发送数、归因课次数、配对编号月报
+- **短信频控核查 API**：同一学员跨课次，按 UTC 秒/记录号升序判定 24 小时两个名额；
+  返回超限短信及当时占额的两个记录号
+- 超限短信不占名额、同秒排序优先者占额、恰好 24 小时前严格出窗
+- `sms_audit_decisions` 预计算表；旧库启动幂等建表并回填，查询不重扫来源日志
+- 补报/更正/撤销后在同一事务内增量重核所涉学员；最早变动前不重判，
+  占额状态收敛后复用尾部判定
 - 按记录号批量 insert/update/delete，批内重号及各类冲突整批拒收
 - 增量重算：只动受影响学员课次与月-渠道格；跨月/跨渠道移动自动扣回旧数
 - 单事务原子性；查询只读预计算表；WAL + 写锁支持并发读
@@ -163,18 +232,21 @@ pytest tests/ -v
 
 ### 已验证
 
-- `pytest` 15/15 通过
-- 真实 uvicorn 进程 + curl 端到端冒烟：补报、月报、配对、重号拒收、
-  撤销回落、跨月移动扣回、非法参数 422 均符合预期
+- `PYTHONPATH=/workspace/.pylibs python3 -m pytest tests/ -q`：**28/28 通过**
+- 随机改报性质测试：增量核查表与从来源记录全量重算的结果、占额键逐项一致
+- 原子性故障测试：核查步骤抛错时，同批来源记录与核查改动均回滚
+- 真实 uvicorn 进程 + curl 端到端冒烟：短信核查、跨月更正后结果从 2024-11
+  移到 2024-10、月报、配对、重号拒收、撤销回落等均符合预期
 - compose YAML 语法校验通过
-- 自测过程中发现并修复两个真实缺陷：①首批数据的月报格未被收集导致月报缺失；
-  ②纯提醒撤销时旧提醒格未重算导致发送数未扣回
 
 ### 还没做完 / 已知边界
 
-- 本环境无 Docker daemon，`docker compose up` 未在本机实际拉起，仅做了语法校验；
-  镜像内流程与本地 uvicorn 一致，需在有 Docker 的环境复跑一次
+- 本环境无 Docker daemon / `docker` CLI，`docker compose up --build` 未在本机实际拉起；
+  已用等价的本地 uvicorn 进程验证应用启动，需在有 Docker 的环境复跑一次 compose
+- 未做鉴权/限流、分页（pairings / sms-audits 全量返回）与多实例部署
+  （单卷 SQLite 仅支持单写者）
 - 配对编号为 SQLite 自增 id，课次重算后编号可能变化（月报里的 `pairing_ids`
   始终与当前 `pairings` 表一致）；如需稳定编号可改为业务哈希键
-- 未做鉴权/限流、分页（pairings 全量返回）与多实例部署（单卷 SQLite 仅支持单写者）
 - 月报只保留被触碰过的格，未出现过的月-渠道查询时返回空列表而非零值行
+- 为兼容不同命名习惯，核查 API 保留了若干路径与字段别名；正式对接建议固定使用
+  `GET /v1/sms-audits` 及 `record_id` / `occupant_record_ids`

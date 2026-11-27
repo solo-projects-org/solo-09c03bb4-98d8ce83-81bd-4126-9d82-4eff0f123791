@@ -19,6 +19,7 @@ import calendar
 import time
 from typing import Iterable
 
+from . import audit
 from .config import ATTRIBUTION_WINDOW_SECONDS
 from .database import write_transaction
 from .models import BatchRecord
@@ -281,5 +282,10 @@ def apply_batch(records: list[BatchRecord]) -> tuple[int, list[str]]:
         # 7) 整格重建月报（旧格重算即完成跨月/跨渠道扣回）
         for report_month, channel in sorted(affected_cells):
             _rebuild_report_cell(conn, report_month, channel)
+
+        # 8) 同一事务内增量重核所涉学员的短信频控。
+        #    任一步失败都会随上面的来源记录/配对/月报一起回滚。
+        affected_students = {student_id for student_id, _ in affected_keys}
+        audit.reconcile_student_audits(conn, affected_students)
 
     return len(records), sorted(f"{s}/{c}" for s, c in affected_keys)

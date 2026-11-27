@@ -59,6 +59,28 @@ CREATE TABLE IF NOT EXISTS monthly_report (
     pairing_ids       TEXT NOT NULL DEFAULT '',   -- 逗号分隔的 pairings.id
     PRIMARY KEY (report_month, channel)
 );
+
+-- 短信频控核查的预计算判定。每条短信一行，查询核查 API 时只读此表，
+-- 不重扫 source_records。*_ids/*_ts 均为逗号分隔且顺序一致。
+CREATE TABLE IF NOT EXISTS sms_audit_decisions (
+    student_id     TEXT NOT NULL,
+    record_id      TEXT PRIMARY KEY,
+    session_id     TEXT NOT NULL,
+    ts             INTEGER NOT NULL,             -- UTC 发送秒
+    report_month   TEXT NOT NULL,                -- UTC 发送月 YYYY-MM
+    is_overlimit   INTEGER NOT NULL CHECK (is_overlimit IN (0, 1)),
+    occupant_ids   TEXT NOT NULL DEFAULT '',     -- 超限时占用两个名额的记录号
+    occupant_ts    TEXT NOT NULL DEFAULT '',
+    before_ids     TEXT NOT NULL DEFAULT '',     -- 判定前窗内占额记录
+    before_ts      TEXT NOT NULL DEFAULT '',
+    active_ids     TEXT NOT NULL DEFAULT '',     -- 判定后窗内占额记录
+    active_ts      TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_sms_audit_student_order
+    ON sms_audit_decisions (student_id, ts, record_id);
+CREATE INDEX IF NOT EXISTS idx_sms_audit_month_overlimit
+    ON sms_audit_decisions (report_month, is_overlimit, ts, record_id);
 """
 
 
@@ -79,11 +101,21 @@ def _connect(db_path: Path) -> sqlite3.Connection:
 
 
 def init_db(db_path: Path | None = None) -> None:
-    """建表（幂等）。"""
+    """建表（幂等），并给旧库补齐短信核查结果。"""
     path = db_path or config.DB_PATH
     conn = _connect(path)
     try:
         conn.executescript(SCHEMA)
+        # 旧版本库已有 source_records 但没有核查行时，在这里一次性回填。
+        # 回填与建表对调用方表现为初始化；后续改报由批量事务增量维护。
+        conn.execute("BEGIN IMMEDIATE;")
+        from .audit import backfill_all_sms_audits
+
+        backfill_all_sms_audits(conn)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
